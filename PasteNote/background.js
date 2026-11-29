@@ -2,14 +2,14 @@
 chrome.runtime.onInstalled.addListener(() => {
   console.log('PasteNote extension installed');
 
-// 创建右键菜单 - 主菜单
-chrome.contextMenus.create({
-  id: 'pastenote-menu',
-  title: 'PasteNote - 插入笔记',
-  contexts: ['editable']
-});
-
-// 创建分类子菜单项（动态生成会在点击时处理）
+  // 先清理再创建，避免重复 id 报错导致菜单缺失
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'pastenote-menu',
+      title: 'PasteNote - 插入笔记',
+      contexts: ['editable']
+    });
+  });
 });
 
 // 处理图标点击打开/关闭侧边栏
@@ -51,19 +51,33 @@ chrome.sidePanel.onClosed.addListener(({ tabId }) => {
 
 // 处理右键菜单点击
 chrome.contextMenus.onClicked.addListener((info, tab) => {
-  console.log('右键菜单被点击:', info.menuItemId);
-  if (info.menuItemId === 'pastenote-menu') {
-    console.log('发送消息到 content script, tabId:', tab.id);
-    // 向 content script 发送消息打开模态框
-    chrome.tabs.sendMessage(tab.id, {
-      action: 'openModal'
-    }, (response) => {
+  if (info.menuItemId !== 'pastenote-menu' || !tab || tab.id === undefined) return;
+
+  // 只发给右键所在的 frame，避免 iframe 场景下插入到错误的位置
+  const frameId = typeof info.frameId === 'number' ? info.frameId : 0;
+  const options = { frameId };
+
+  chrome.tabs.sendMessage(tab.id, { action: 'openModal' }, options, () => {
+    if (!chrome.runtime.lastError) return;
+    console.debug('Content script not ready:', chrome.runtime.lastError.message);
+
+    // 页面在插件安装/更新前就已打开时，content script 不存在，这里补注入一次
+    if (!chrome.scripting || !chrome.scripting.executeScript) return;
+    chrome.scripting.executeScript({
+      target: { tabId: tab.id, frameIds: [frameId] },
+      files: ['content.js']
+    }, () => {
       if (chrome.runtime.lastError) {
-        // 静默处理消息发送失败，不影响功能
-        console.debug('Content script not ready:', chrome.runtime.lastError.message);
+        console.debug('Inject content script failed:', chrome.runtime.lastError.message);
+        return;
       }
+      chrome.tabs.sendMessage(tab.id, { action: 'openModal' }, options, () => {
+        if (chrome.runtime.lastError) {
+          console.debug('Content script still not ready:', chrome.runtime.lastError.message);
+        }
+      });
     });
-  }
+  });
 });
 
 // Handle storage changes

@@ -15,6 +15,9 @@ class PasteNoteModal {
      this.scrollHandler = null;
      this.lastFocusedElement = null;
      this.insertTargetElement = null; // 专门记录插入目标
+     this.rightClickTarget = null; // 右键命中的可编辑元素（可穿透 shadow DOM）
+     this.savedInputSelection = null; // 右键时 input/textarea 的光标位置
+     this.savedRange = null; // 右键时 contentEditable 的选区
     this.imageHoverEnabled = true; // 图片预览开关
     this.nsfwFilterEnabled = false; // NSFW过滤开关
 
@@ -24,6 +27,9 @@ class PasteNoteModal {
          this.lastFocusedElement = e.target;
        }
      });
+
+     // 记录右键命中的输入框与光标位置，避免依赖 focusin / activeElement
+     document.addEventListener('contextmenu', (e) => this.captureRightClickContext(e), true);
 
      // 监听图片预览开关变化（与侧边栏同步）
      chrome.storage.onChanged.addListener((changes, namespace) => {
@@ -48,14 +54,56 @@ class PasteNoteModal {
       el.isContentEditable;
   }
 
+  // 右键时记录真正的插入目标与光标位置
+  captureRightClickContext(event) {
+    // 模态框内部的右键（搜索框）不参与记录
+    if (this.modal && this.modal.contains(event.target)) return;
+
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const target = path.find(node => node && node.nodeType === Node.ELEMENT_NODE && this.isEditableElement(node))
+      || (this.isEditableElement(event.target) ? event.target : null);
+
+    this.rightClickTarget = target || null;
+    this.savedInputSelection = null;
+    this.savedRange = null;
+
+    if (!target) return;
+
+    if (target.isContentEditable) {
+      const selection = window.getSelection();
+      if (selection && selection.rangeCount > 0) {
+        const range = selection.getRangeAt(0);
+        if (target.contains(range.commonAncestorContainer)) {
+          this.savedRange = range.cloneRange();
+        }
+      }
+    } else {
+      // email / url 等类型的输入框不支持读取选区，忽略即可
+      try {
+        this.savedInputSelection = {
+          element: target,
+          start: target.selectionStart,
+          end: target.selectionEnd
+        };
+      } catch (e) {
+        this.savedInputSelection = null;
+      }
+    }
+  }
+
   // 从 Shadow DOM 中获取元素
   $(id) {
     return this.shadowRoot ? this.shadowRoot.getElementById(id) : null;
   }
 
   async findTargetInput() {
-    // 优先使用最后聚焦的元素
-    if (this.lastFocusedElement && this.isEditableElement(this.lastFocusedElement)) {
+    // 优先使用右键命中的输入框
+    if (this.isEditableElement(this.rightClickTarget) && this.rightClickTarget.isConnected) {
+      return this.rightClickTarget;
+    }
+
+    // 其次使用最后聚焦的元素
+    if (this.lastFocusedElement && this.isEditableElement(this.lastFocusedElement) && this.lastFocusedElement.isConnected) {
       return this.lastFocusedElement;
     }
 
@@ -84,13 +132,22 @@ class PasteNoteModal {
      const result = await chrome.storage.local.get(['memos_notes', 'memos_categories']);
      this.notes = result.memos_notes || [];
      this.categories = result.memos_categories || { "default": [] };
-     // 为旧数据添加分类属性
+     // 为旧数据补齐字段，避免渲染或点击时读取 undefined 抛异常
      this.notes.forEach(note => {
        if (!note.category) {
          note.category = 'default';
        }
        if (typeof note.archived !== 'boolean') {
          note.archived = false;
+       }
+       if (!Array.isArray(note.tags)) {
+         note.tags = [];
+       }
+       if (typeof note.content !== 'string') {
+         note.content = note.content == null ? '' : String(note.content);
+       }
+       if (typeof note.title !== 'string') {
+         note.title = note.title == null ? '' : String(note.title);
        }
      });
      // 关键：对原始数据进行排序，确保后续所有操作都基于有序数据
@@ -105,7 +162,7 @@ class PasteNoteModal {
      this.renderedCount = 0;
      this.selectedTag = null;
 
-     // 在打开模态框时记录插入目标
+     // 在打开模态框时记录插入目标（右键命中的元素优先）
      this.insertTargetElement = await this.findTargetInput();
 
      // 清理旧的图片预览浮层
@@ -716,102 +773,176 @@ class PasteNoteModal {
    }
 
   async insertNoteContent(content) {
+    const text = content == null ? '' : String(content);
     // 使用打开模态框时记录的插入目标
     let targetInput = this.insertTargetElement;
 
-    // 如果记录的目标不存在或不可编辑，尝试重新查找
-    if (!targetInput || !this.isEditableElement(targetInput)) {
+    // 如果记录的目标不存在、已从文档移除或不可编辑，尝试重新查找
+    if (!targetInput || !targetInput.isConnected || !this.isEditableElement(targetInput)) {
       targetInput = await this.findTargetInput();
     }
 
-    if (!targetInput || !this.isEditableElement(targetInput)) {
+    if (!targetInput || !targetInput.isConnected || !this.isEditableElement(targetInput)) {
       alert('未找到可编辑的输入框，请先点击输入框');
       return;
     }
 
-    // 清空现有内容
-    if (targetInput.isContentEditable) {
-      targetInput.innerHTML = '';
-    } else {
-      targetInput.value = '';
-    }
-    targetInput.dispatchEvent(new Event('input', { bubbles: true }));
+    // 先聚焦，再在光标处插入（不再清空原有内容）
+    try {
+      targetInput.focus();
+    } catch (e) {}
 
-    // 插入内容
     if (targetInput.isContentEditable) {
-      await this.insertContentEditable(targetInput, content);
+      await this.insertContentEditable(targetInput, text);
     } else {
-      await this.insertInput(targetInput, content);
+      await this.insertInput(targetInput, text);
     }
-
-    // 聚焦输入框
-    targetInput.focus();
 
     // 关闭模态框
     this.hide();
   }
 
   async insertInput(element, content) {
-    const newValue = content;
-    element.value = newValue;
+    // 计算插入位置：优先使用右键时记录的光标，其次使用当前光标，最后追加到末尾
+    let start = null;
+    let end = null;
 
-    const newCursorPos = content.length;
-    element.setSelectionRange(newCursorPos, newCursorPos);
+    if (this.savedInputSelection && this.savedInputSelection.element === element) {
+      start = this.savedInputSelection.start;
+      end = this.savedInputSelection.end;
+    } else {
+      try {
+        start = element.selectionStart;
+        end = element.selectionEnd;
+      } catch (e) {
+        // number 等类型不支持选区
+        start = null;
+      }
+    }
 
-    element.dispatchEvent(new Event('input', { bubbles: true }));
+    const oldValue = element.value || '';
+    if (typeof start !== 'number' || start < 0 || start > oldValue.length) {
+      start = oldValue.length;
+    }
+    if (typeof end !== 'number' || end < start || end > oldValue.length) {
+      end = start;
+    }
+
+    try {
+      element.setSelectionRange(start, end);
+    } catch (e) {
+      // 某些 input type 不支持 setSelectionRange，忽略后走兜底逻辑
+    }
+
+    // 优先使用浏览器原生插入：会派发真实 input 事件，React/Vue 等受控组件能同步状态
+    let inserted = false;
+    try {
+      inserted = document.execCommand('insertText', false, content);
+    } catch (e) {
+      inserted = false;
+    }
+
+    if (inserted && element.value !== oldValue) {
+      return;
+    }
+
+    // 兜底：用原生 value setter 写入，绕过框架重写的 setter，确保 change 能被感知
+    const newValue = oldValue.slice(0, start) + content + oldValue.slice(end);
+    const proto = element.tagName === 'TEXTAREA'
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+
+    if (descriptor && descriptor.set) {
+      descriptor.set.call(element, newValue);
+    } else {
+      element.value = newValue;
+    }
+
+    const caret = start + content.length;
+    try {
+      element.setSelectionRange(caret, caret);
+    } catch (e) {}
+
+    element.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      inputType: 'insertText',
+      data: content
+    }));
     element.dispatchEvent(new Event('change', { bubbles: true }));
   }
 
   async insertContentEditable(element, content) {
     const selection = window.getSelection();
-    let inserted = false;
+    let range = null;
 
-    if (selection.rangeCount > 0) {
-      const range = selection.getRangeAt(0);
-      if (element.contains(range.commonAncestorContainer)) {
-        range.deleteContents();
-
-        // 处理多行文本
-        const lines = content.split('\n');
-        const fragment = document.createDocumentFragment();
-
-        lines.forEach((line, index) => {
-          fragment.appendChild(document.createTextNode(line));
-          if (index < lines.length - 1) {
-            fragment.appendChild(document.createElement('br'));
-          }
-        });
-
-        range.insertNode(fragment);
-        range.collapse(false);
-        selection.removeAllRanges();
-        selection.addRange(range);
-        inserted = true;
-      }
+    // 恢复右键时的选区，否则插入到内容末尾
+    if (this.savedRange && element.contains(this.savedRange.commonAncestorContainer)) {
+      range = this.savedRange.cloneRange();
     }
-
-    if (!inserted) {
-      // 如果无法插入到选区，直接设置 innerHTML
-      const htmlContent = content.split('\n').map(line => {
-        const escaped = line
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-        return `<p>${escaped || '<br>'}</p>`;
-      }).join('');
-
-      element.innerHTML = htmlContent;
-
-      // 移动光标到末尾
-      const range = document.createRange();
-      const sel = window.getSelection();
+    if (!range) {
+      range = document.createRange();
       range.selectNodeContents(element);
       range.collapse(false);
-      sel.removeAllRanges();
-      sel.addRange(range);
     }
 
-    element.dispatchEvent(new Event('input', { bubbles: true }));
+    try {
+      element.focus();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+    } catch (e) {}
+
+    const before = element.innerHTML;
+
+    // 优先使用原生插入：Quill / ProseMirror / Lexical 等编辑器依赖 beforeinput / input 事件
+    let inserted = false;
+    try {
+      inserted = document.execCommand('insertText', false, content);
+    } catch (e) {
+      inserted = false;
+    }
+
+    if (inserted && element.innerHTML !== before) {
+      return;
+    }
+
+    // 兜底：手动插入文本节点（保留换行），不再整体重写 innerHTML
+    const targetRange = selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : range;
+    const canInsert = targetRange && element.contains(targetRange.commonAncestorContainer);
+
+    if (canInsert) {
+      targetRange.deleteContents();
+    }
+
+    const lines = content.split('\n');
+    const fragment = document.createDocumentFragment();
+    lines.forEach((line, index) => {
+      if (line) {
+        fragment.appendChild(document.createTextNode(line));
+      }
+      if (index < lines.length - 1) {
+        fragment.appendChild(document.createElement('br'));
+      }
+    });
+
+    if (canInsert) {
+      targetRange.insertNode(fragment);
+      targetRange.collapse(false);
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(targetRange);
+      }
+    } else {
+      element.appendChild(fragment);
+    }
+
+    element.dispatchEvent(new InputEvent('input', {
+      bubbles: true,
+      inputType: 'insertText',
+      data: content
+    }));
   }
 
   renderNotes() {
@@ -1077,7 +1208,8 @@ class PasteNoteModal {
       // 点击插入内容到输入框
       noteItem.addEventListener('click', () => {
         // 检查是否有 url 标签（不区分大小写）
-        const hasUrlTag = note.tags.some(tag => tag.toLowerCase() === 'url');
+        const tags = Array.isArray(note.tags) ? note.tags : [];
+        const hasUrlTag = tags.some(tag => String(tag).toLowerCase() === 'url');
         if (hasUrlTag) {
           // 以换行为分界线：第一部分是URL，第二部分是prompt
           const parts = note.content.split('\n\n');
