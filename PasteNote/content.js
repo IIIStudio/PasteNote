@@ -1,4 +1,7 @@
 // PasteNote Modal
+(() => {
+  if (globalThis.pastenoteModal) return;
+
 class PasteNoteModal {
    constructor() {
      this.modal = null;
@@ -34,14 +37,19 @@ class PasteNoteModal {
      // 监听图片预览开关变化（与侧边栏同步）
      chrome.storage.onChanged.addListener((changes, namespace) => {
        if (namespace === 'local' && changes.imageHoverEnabled) {
-         this.imageHoverEnabled = changes.imageHoverEnabled.newValue;
+         this.imageHoverEnabled = changes.imageHoverEnabled.newValue !== false;
+         if (!this.imageHoverEnabled) this.cleanupImagePreviews();
        }
        if (namespace === 'local' && changes.nsfwFilterEnabled) {
-         this.nsfwFilterEnabled = changes.nsfwFilterEnabled.newValue;
+         this.nsfwFilterEnabled = changes.nsfwFilterEnabled.newValue === true;
          // 同步更新 toggle 状态
          const toggle = this.$('pastenote-nsfw-toggle-input');
          if (toggle) {
            toggle.checked = this.nsfwFilterEnabled;
+         }
+         if (this.modal && this.modal.style.display !== 'none') {
+           this.filterNotes(this.$('pastenote-search').value);
+           this.renderTags();
          }
        }
      });
@@ -115,7 +123,7 @@ class PasteNoteModal {
 
     // 尝试使用当前选区
     const selection = window.getSelection();
-    if (selection.rangeCount > 0) {
+    if (selection && selection.rangeCount > 0) {
       const range = selection.getRangeAt(0);
       const container = range.commonAncestorContainer;
       if (container.nodeType === Node.TEXT_NODE) {
@@ -129,34 +137,17 @@ class PasteNoteModal {
 
    async show() {
      // 加载笔记和分类
-     const result = await chrome.storage.local.get(['memos_notes', 'memos_categories']);
-     this.notes = result.memos_notes || [];
-     this.categories = result.memos_categories || { "default": [] };
-     // 为旧数据补齐字段，避免渲染或点击时读取 undefined 抛异常
-     this.notes.forEach(note => {
-       if (!note.category) {
-         note.category = 'default';
-       }
-       if (typeof note.archived !== 'boolean') {
-         note.archived = false;
-       }
-       if (!Array.isArray(note.tags)) {
-         note.tags = [];
-       }
-       if (typeof note.content !== 'string') {
-         note.content = note.content == null ? '' : String(note.content);
-       }
-       if (typeof note.title !== 'string') {
-         note.title = note.title == null ? '' : String(note.title);
-       }
+     const result = await chrome.storage.local.get([
+       'memos_notes', 'memos_categories', 'imageHoverEnabled', 'nsfwFilterEnabled'
+     ]);
+     const data = PasteNoteData.normalizeData({
+       memos_notes: result.memos_notes ?? [],
+       memos_categories: result.memos_categories
      });
-     // 关键：对原始数据进行排序，确保后续所有操作都基于有序数据
-     this.notes.sort((a, b) => {
-       if (a.pinned && !b.pinned) return -1;
-       if (!a.pinned && b.pinned) return 1;
-       return new Date(b.createdAt) - new Date(a.createdAt);
-     });
-     this.filteredNotes = [...this.notes];
+     this.notes = data.memos_notes;
+     this.categories = data.memos_categories;
+     this.imageHoverEnabled = result.imageHoverEnabled !== false;
+     this.nsfwFilterEnabled = result.nsfwFilterEnabled === true;
      this.currentCategory = 'default';
      this.currentPage = 1;
      this.renderedCount = 0;
@@ -168,31 +159,19 @@ class PasteNoteModal {
      // 清理旧的图片预览浮层
      this.cleanupImagePreviews();
 
-     // 加载图片预览开关状态
-     try {
-       const toggleResult = await chrome.storage.local.get(['imageHoverEnabled', 'nsfwFilterEnabled']);
-       this.imageHoverEnabled = toggleResult.imageHoverEnabled !== undefined ? toggleResult.imageHoverEnabled : true;
-       this.nsfwFilterEnabled = toggleResult.nsfwFilterEnabled === true;
-     } catch (e) {
-       this.imageHoverEnabled = true;
-       this.nsfwFilterEnabled = false;
-     }
-
      if (!this.modal) {
        this.modal = this.createModal();
        document.body.appendChild(this.modal);
      }
 
      this.modal.style.display = 'flex';
+     this.$('pastenote-search').value = '';
+     this.$('pastenote-nsfw-toggle-input').checked = this.nsfwFilterEnabled;
 
-     // 使用 requestAnimationFrame 确保 DOM 已更新
-     requestAnimationFrame(() => {
-       this.renderCategories();
-       this.renderTags();
-       this.renderNotes();
-       // 重新绑定滚动事件
-       this.bindScrollEvent();
-     });
+     this.renderCategories();
+     this.renderTags();
+     this.filterNotes('');
+     this.bindScrollEvent();
 
      // 添加键盘事件监听
      document.addEventListener('keydown', this.keyboardHandler);
@@ -208,8 +187,42 @@ class PasteNoteModal {
   }
 
   cleanupImagePreviews() {
-    // 清除 document.body 上所有图片预览浮层
-    document.querySelectorAll('.pastenote-img-preview').forEach(el => el.remove());
+    if (this.imagePreview) this.imagePreview.remove();
+    this.imagePreview = null;
+  }
+
+  showImagePreview(noteItem, imageUrl) {
+    if (!this.imageHoverEnabled) return;
+    if (!this.imagePreview) {
+      this.imagePreview = document.createElement('div');
+      this.imagePreview.className = 'pastenote-img-preview';
+      this.imagePreview.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;opacity:0;transition:opacity 0.2s;min-width:100px;min-height:60px;max-width:380px;max-height:300px;overflow:hidden;background:#fff;border:1px solid #ddd;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,0.15);padding:4px;display:block;';
+      const img = document.createElement('img');
+      img.style.cssText = 'width:auto;max-width:100%;max-height:290px;object-fit:contain;border-radius:4px;display:block;';
+      img.onerror = () => { img.style.display = 'none'; };
+      this.imagePreview.appendChild(img);
+      document.body.appendChild(this.imagePreview);
+    }
+    const img = this.imagePreview.querySelector('img');
+    if (img.getAttribute('src') !== imageUrl) {
+      img.style.display = 'block';
+      img.src = imageUrl;
+    }
+    const rect = noteItem.getBoundingClientRect();
+    const previewWidth = 380;
+    const previewHeight = 300;
+    let left = rect.right + 8;
+    let top = rect.bottom - previewHeight;
+    if (top < 10) top = rect.top;
+    if (left + previewWidth > window.innerWidth - 10) left = rect.left - previewWidth - 8;
+    if (left < 10) {
+      left = rect.left;
+      top = rect.bottom + 6;
+    }
+    top = Math.max(10, Math.min(top, window.innerHeight - previewHeight - 10));
+    this.imagePreview.style.left = Math.max(10, left) + 'px';
+    this.imagePreview.style.top = top + 'px';
+    this.imagePreview.style.opacity = '1';
   }
 
   createModal() {
@@ -470,6 +483,7 @@ class PasteNoteModal {
          await chrome.storage.local.set({ nsfwFilterEnabled: e.target.checked });
        } catch (err) {}
        this.filterNotes(searchInput.value);
+       this.renderTags();
      });
 
      // 设置分类区域拖动效果
@@ -548,12 +562,12 @@ class PasteNoteModal {
        cursor: pointer;
        transition: background 0.15s;
        white-space: nowrap;
-       background: ${this.currentCategory === 'all' ? '#000' : '#fff'};
-       color: ${this.currentCategory === 'all' ? '#fff' : '#000'};
+       background: ${this.currentCategory === null ? '#000' : '#fff'};
+       color: ${this.currentCategory === null ? '#fff' : '#000'};
      `;
      allCategory.textContent = '全部';
      allCategory.addEventListener('click', () => {
-       this.currentCategory = 'all';
+       this.currentCategory = null;
        this.currentPage = 1;
        this.renderedCount = 0;
        this.selectedTag = null;
@@ -617,79 +631,21 @@ class PasteNoteModal {
    }
 
   escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return PasteNoteData.escapeHtml(text);
   }
 
   getNoteColorStyle(color) {
-    const colorMap = {
-      'white': {
-        background: '#fff',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      'ffe66e': {
-        background: '#fff2cc',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      'a1ef9b': {
-        background: '#e6f7e6',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      'ffafdf': {
-        background: '#ffe6f2',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      'd7afff': {
-        background: '#f0e6ff',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      '9edfff': {
-        background: '#e6f3ff',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      'e0e0e0': {
-        background: '#f5f5f5',
-        color: '#000',
-        border: '#000',
-        previewColor: '#666',
-        tagBorder: '#999',
-        timeColor: '#999'
-      },
-      '767676': {
-        background: '#767676',
-        color: '#fff',
-        border: '#000',
-        previewColor: 'rgba(255, 255, 255, 0.8)',
-        tagBorder: 'rgba(255, 255, 255, 0.5)',
-        timeColor: 'rgba(255, 255, 255, 0.6)'
-      }
+    const backgrounds = {
+      white: '#fff', ffe66e: '#fff2cc', a1ef9b: '#e6f7e6', ffafdf: '#ffe6f2',
+      d7afff: '#f0e6ff', '9edfff': '#e6f3ff', e0e0e0: '#f5f5f5', '767676': '#767676', pinned: '#000'
     };
-    return colorMap[color] || colorMap['white'];
+    const dark = color === '767676' || color === 'pinned';
+    return {
+      background: backgrounds[color] || '#fff', color: dark ? '#fff' : '#000', border: '#000',
+      previewColor: dark ? 'rgba(255, 255, 255, 0.8)' : '#666',
+      tagBorder: dark ? 'rgba(255, 255, 255, 0.5)' : '#999',
+      timeColor: dark ? 'rgba(255, 255, 255, 0.6)' : '#999'
+    };
   }
 
   renderTags() {
@@ -697,9 +653,10 @@ class PasteNoteModal {
     if (!tagsBox) return;
 
      // 获取当前分类下的笔记
-     let currentCategoryNotes = this.notes;
-     if (this.currentCategory && this.currentCategory !== 'all') {
-       currentCategoryNotes = this.notes.filter(note => note.category === this.currentCategory);
+     let currentCategoryNotes = this.notes.filter(note => !note.archived &&
+       !(this.nsfwFilterEnabled && note.tags.some(tag => tag.toLowerCase() === 'nsfw')));
+     if (this.currentCategory !== null) {
+       currentCategoryNotes = currentCategoryNotes.filter(note => note.category === this.currentCategory);
      }
 
      // 收集当前分类下的所有标签
@@ -951,6 +908,7 @@ class PasteNoteModal {
 
      // 如果是第一次加载或重新渲染，清空容器
      if (this.currentPage === 1) {
+       this.cleanupImagePreviews();
        content.innerHTML = '';
        this.renderedCount = 0;
      }
@@ -993,215 +951,92 @@ class PasteNoteModal {
     const startIndex = (this.currentPage - 1) * this.pageSize;
     const endIndex = Math.min(startIndex + this.pageSize, this.filteredNotes.length);
 
-    // 如果没有更多笔记，移除加载提示
-    if (startIndex >= this.filteredNotes.length) {
-      const loadingIndicator = this.$('pastenote-loading');
-      if (loadingIndicator) {
-        loadingIndicator.textContent = '已加载全部笔记';
-        loadingIndicator.style.display = 'block';
-      }
-      return;
-    }
+    if (startIndex >= this.filteredNotes.length) return;
 
     // 渲染当前页的笔记
+    const fragment = document.createDocumentFragment();
     for (let i = startIndex; i < endIndex; i++) {
       const note = this.filteredNotes[i];
-       const noteItem = document.createElement('div');
-       noteItem.className = 'pastenote-note-item';
-       
-       // 创建时间
-       const createTime = new Date(note.createdAt).toLocaleString('zh-CN');
+      const noteItem = document.createElement('div');
+      noteItem.className = 'pastenote-note-item';
+      const createTime = new Date(note.createdAt).toLocaleString('zh-CN');
 
-       if (note.pinned) {
-         // 置顶笔记：黑底白字，与侧边栏一致
-         noteItem.style.cssText = `
-           background: #000;
-           color: #fff;
-           border: 1px solid #000;
-           padding: 8px;
-           margin-bottom: 8px;
-           cursor: pointer;
-           position: relative;
-         `;
-         noteItem.innerHTML = `
-           <div style="
-             font-weight: 600;
-             margin-bottom: 4px;
-             padding-right: 40px;
-             overflow: hidden;
-             text-overflow: ellipsis;
-             white-space: nowrap;
-             font-size: 14px;
-           ">
-             ${this.escapeHtml(note.title || '无标题')}
-           </div>
-           <div style="
-             font-size: 12px;
-             color: rgba(255, 255, 255, 0.8);
-             margin-bottom: 4px;
-             padding-right: 40px;
-             overflow: hidden;
-             text-overflow: ellipsis;
-             white-space: nowrap;
-           ">
-             ${this.escapeHtml(note.content.substring(0, 50))}${note.content.length > 50 ? '...' : ''}
-           </div>
-           ${note.tags && note.tags.length > 0 ? `
-             <div style="
-               display: flex;
-               gap: 4px;
-               flex-wrap: wrap;
-               padding-right: 40px;
-             ">
-               ${note.tags.map(tag => `
-                 <span style="
-                   font-size: 10px;
-                   padding: 1px 4px;
-                   border: 1px solid rgba(255, 255, 255, 0.5);
-                   color: #fff;
-                 ">
-                   ${this.escapeHtml(tag)}
-                 </span>
-               `).join('')}
-             </div>
-           ` : ''}
-           <div style="
-             font-size: 10px;
-             color: rgba(255, 255, 255, 0.6);
-             position: absolute;
-             bottom: 1px;
-             right: 2px;
-           ">${createTime}</div>
-         `;
-        } else {
-          // 普通笔记：应用背景颜色
-          const colorStyle = this.getNoteColorStyle(note.color);
-          noteItem.style.cssText = `
-            background: ${colorStyle.background};
-            color: ${colorStyle.color};
-            border: 1px solid ${colorStyle.border};
-            padding: 8px;
-            margin-bottom: 8px;
-            cursor: pointer;
-            position: relative;
-          `;
-          noteItem.innerHTML = `
-            <div style="
-              font-weight: 600;
-              margin-bottom: 4px;
-              padding-right: 40px;
-              overflow: hidden;
-              text-overflow: ellipsis;
-              white-space: nowrap;
-              font-size: 14px;
-            ">
-              ${this.escapeHtml(note.title || '无标题')}
-            </div>
-            <div style="
-              font-size: 12px;
-              color: ${colorStyle.previewColor};
-              margin-bottom: 4px;
-              padding-right: 40px;
-              overflow: hidden;
-              text-overflow: ellipsis;
-              white-space: nowrap;
-            ">
-              ${this.escapeHtml(note.content.substring(0, 50))}${note.content.length > 50 ? '...' : ''}
-            </div>
-            ${note.tags && note.tags.length > 0 ? `
-              <div style="
-                display: flex;
-                gap: 4px;
-                flex-wrap: wrap;
-                padding-right: 40px;
+      // 置顶和普通笔记复用同一份卡片结构。
+      const colorStyle = this.getNoteColorStyle(note.pinned ? 'pinned' : note.color);
+      noteItem.style.cssText = `
+        background: ${colorStyle.background};
+        color: ${colorStyle.color};
+        border: 1px solid ${colorStyle.border};
+        padding: 8px;
+        margin-bottom: 8px;
+        cursor: pointer;
+        position: relative;
+      `;
+      noteItem.innerHTML = `
+        <div style="
+          font-weight: 600;
+          margin-bottom: 4px;
+          padding-right: 40px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+          font-size: 14px;
+        ">
+          ${this.escapeHtml(note.title || '无标题')}
+        </div>
+        <div style="
+          font-size: 12px;
+          color: ${colorStyle.previewColor};
+          margin-bottom: 4px;
+          padding-right: 40px;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        ">
+          ${this.escapeHtml(note.content.substring(0, 50))}${note.content.length > 50 ? '...' : ''}
+        </div>
+        ${note.tags.length > 0 ? `
+          <div style="display: flex; gap: 4px; flex-wrap: wrap; padding-right: 40px;">
+            ${note.tags.map(tag => `
+              <span style="
+                font-size: 10px;
+                padding: 1px 4px;
+                border: 1px solid ${colorStyle.tagBorder};
+                color: ${note.pinned ? '#fff' : colorStyle.previewColor};
               ">
-                ${note.tags.map(tag => `
-                  <span style="
-                    font-size: 10px;
-                    padding: 1px 4px;
-                    border: 1px solid ${colorStyle.tagBorder};
-                    color: ${colorStyle.previewColor};
-                  ">
-                    ${this.escapeHtml(tag)}
-                  </span>
-                `).join('')}
-              </div>
-            ` : ''}
-            <div style="
-              font-size: 10px;
-              color: ${colorStyle.timeColor};
-              position: absolute;
-              bottom: 1px;
-              right: 2px;
-            ">${createTime}</div>
-          `;
-        }
+                ${this.escapeHtml(tag)}
+              </span>
+            `).join('')}
+          </div>
+        ` : ''}
+        <div style="
+          font-size: 10px;
+          color: ${colorStyle.timeColor};
+          position: absolute;
+          bottom: 1px;
+          right: 2px;
+        ">${createTime}</div>
+      `;
 
-        // 鼠标悬停效果：只有普通笔记会变，置顶笔记保持黑色
-        // 对于有颜色的笔记，悬停时稍微加深颜色而不是变成白色
-        if (!note.pinned) {
-          const colorStyle = this.getNoteColorStyle(note.color);
-          if (note.color && note.color !== 'white') {
-            // 有颜色的笔记：悬停时稍微加深
-            noteItem.addEventListener('mouseenter', () => {
-              noteItem.style.filter = 'brightness(0.9)';
-            });
-            noteItem.addEventListener('mouseleave', () => {
-              noteItem.style.filter = 'none';
-            });
-          } else {
-            // 白色笔记：原来的悬停效果
-            noteItem.addEventListener('mouseenter', () => {
-              noteItem.style.background = '#f5f5f5';
-            });
-            noteItem.addEventListener('mouseleave', () => {
-              noteItem.style.background = '#fff';
-            });
-          }
+      // 普通笔记悬停时加深背景，置顶笔记保持黑色。
+      if (!note.pinned) {
+        if (note.color !== 'white') {
+          noteItem.addEventListener('mouseenter', () => { noteItem.style.filter = 'brightness(0.9)'; });
+          noteItem.addEventListener('mouseleave', () => { noteItem.style.filter = 'none'; });
+        } else {
+          noteItem.addEventListener('mouseenter', () => { noteItem.style.background = '#f5f5f5'; });
+          noteItem.addEventListener('mouseleave', () => { noteItem.style.background = '#fff'; });
         }
+      }
 
-      // 有图片链接时，添加图片预览浮层（全部用 inline style）
+      // 悬停时才加载图片，所有卡片复用一个浮层。
       if (note.imageUrl && note.imageUrl.trim()) {
-        const previewDiv = document.createElement('div');
-        previewDiv.className = 'pastenote-img-preview';
-        previewDiv.style.cssText = 'position:fixed;z-index:2147483648;pointer-events:none;opacity:0;transition:opacity 0.2s;min-width:100px;min-height:60px;max-width:380px;max-height:300px;overflow:hidden;background:#fff;border:1px solid #ddd;border-radius:8px;box-shadow:0 4px 20px rgba(0,0,0,0.15);padding:4px;display:block;';
-        const img = document.createElement('img');
-        img.src = note.imageUrl;
-        img.style.cssText = 'width:auto;max-width:100%;max-height:290px;object-fit:contain;border-radius:4px;display:block;';
-        img.onerror = function() {
-          img.style.display = 'none';
-        };
-        previewDiv.appendChild(img);
-        document.body.appendChild(previewDiv);
-
         noteItem.addEventListener('mouseenter', () => {
-          if (!this.imageHoverEnabled) return;
-          const rect = noteItem.getBoundingClientRect();
-          const previewWidth = 380;
-          const previewHeight = 300;
-
-          let left = rect.right + 8;
-          let top = rect.bottom - previewHeight;
-          if (top < 10) top = rect.top;
-          if (left + previewWidth > window.innerWidth - 10) {
-            left = rect.left - previewWidth - 8;
-          }
-          if (left < 10) {
-            left = rect.left;
-            top = rect.bottom + 6;
-          }
-          if (top + previewHeight > window.innerHeight - 10) {
-            top = window.innerHeight - previewHeight - 10;
-          }
-          if (top < 10) top = 10;
-
-          previewDiv.style.left = left + 'px';
-          previewDiv.style.top = top + 'px';
-          previewDiv.style.opacity = '1';
+          this.showImagePreview(noteItem, note.imageUrl);
         });
 
         noteItem.addEventListener('mouseleave', () => {
-          previewDiv.style.opacity = '0';
+          if (this.imagePreview) this.imagePreview.style.opacity = '0';
         });
       }
 
@@ -1233,65 +1068,30 @@ class PasteNoteModal {
         }
       });
 
-      content.appendChild(noteItem);
+      fragment.appendChild(noteItem);
       this.renderedCount = endIndex;
     }
+    content.appendChild(fragment);
 
-    // 更新加载提示
-    this.updateLoadingIndicator();
   }
 
    filterNotes(keyword) {
        const content = this.$('pastenote-notes-content');
        if (!content) return;
 
-       // 根据选中的分类过滤
-       this.filteredNotes = [...this.notes];
-
-       // NSFW过滤：开启时排除带有NSFW标签的笔记
-       if (this.nsfwFilterEnabled) {
-         this.filteredNotes = this.filteredNotes.filter(note =>
-           !note.tags || !note.tags.some(tag => tag.toLowerCase() === 'nsfw')
-         );
-       }
-
-       // 已归档的笔记不参与右键插入列表
-       this.filteredNotes = this.filteredNotes.filter(note => !note.archived);
-
-
-       if (this.currentCategory && this.currentCategory !== 'all') {
-         this.filteredNotes = this.filteredNotes.filter(note => note.category === this.currentCategory);
-       }
-
-       // 根据选中的标签过滤
-       if (this.selectedTag) {
-         this.filteredNotes = this.filteredNotes.filter(note =>
-           note.tags && note.tags.includes(this.selectedTag)
-         );
-       }
-
-       // 再根据关键词过滤
-       if (keyword) {
-         this.filteredNotes = this.filteredNotes.filter(note =>
-           (note.title || '').toLowerCase().includes(keyword.toLowerCase()) ||
-           (note.content || '').toLowerCase().includes(keyword.toLowerCase()) ||
-           (note.tags && note.tags.some(tag => tag.toLowerCase().includes(keyword.toLowerCase())))
-         );
-       }
-
-       // 置顶笔记排在前面，非置顶的按创建时间倒序排列（与popup/sidebar保持一致）
-       this.filteredNotes.sort((a, b) => {
-         if (a.pinned && !b.pinned) return -1;
-         if (!a.pinned && b.pinned) return 1;
-         // 都是置顶或都不是置顶时，按创建时间倒序（新的在前）
-         return new Date(b.createdAt) - new Date(a.createdAt);
+       this.cleanupImagePreviews();
+       this.filteredNotes = PasteNoteData.filterNotes(this.notes, {
+         search: keyword,
+         category: this.currentCategory,
+         tags: this.selectedTag ? [this.selectedTag] : [],
+         hideArchived: true,
+         hideNsfw: this.nsfwFilterEnabled
        });
 
        this.currentPage = 1;
        this.renderedCount = 0;
 
        if (this.filteredNotes.length === 0) {
-         content.innerHTML = '';
          content.innerHTML = `
            <div style="
              text-align: center;
@@ -1317,36 +1117,6 @@ class PasteNoteModal {
     if (event.key === 'Escape') {
       event.preventDefault();
       this.hide();
-    }
-  }
-
-  updateLoadingIndicator() {
-    const content = this.$('pastenote-notes-content');
-    if (!content) return;
-
-    // 创建或更新加载提示
-    let loadingIndicator = this.$('pastenote-loading');
-
-    if (this.renderedCount < this.filteredNotes.length) {
-      if (!loadingIndicator) {
-        loadingIndicator = document.createElement('div');
-        loadingIndicator.id = 'pastenote-loading';
-        loadingIndicator.style.cssText = `
-          text-align: center;
-          padding: 20px;
-          color: #999;
-          font-size: 14px;
-          display: none;
-        `;
-        loadingIndicator.textContent = '加载中...';
-        content.appendChild(loadingIndicator);
-      }
-      loadingIndicator.style.display = 'none';
-    } else {
-      // 不显示"已加载全部笔记"，直接隐藏加载提示
-      if (loadingIndicator) {
-        loadingIndicator.style.display = 'none';
-      }
     }
   }
 
@@ -1383,42 +1153,33 @@ class PasteNoteModal {
       }
     };
 
-    content.addEventListener('scroll', this.scrollHandler);
+    content.addEventListener('scroll', this.scrollHandler, { passive: true });
   }
 
-  async loadMoreNotes() {
-    if (this.isLoading) return;
-
+  loadMoreNotes() {
+    if (this.isLoading || this.renderedCount >= this.filteredNotes.length) return;
     this.isLoading = true;
-
-    const loadingIndicator = this.$('pastenote-loading');
-    if (loadingIndicator) {
-      loadingIndicator.textContent = '加载中...';
-      loadingIndicator.style.display = 'block';
-    }
-
-    // 模拟异步加载延迟
-    await new Promise(resolve => setTimeout(resolve, 300));
-
-    this.currentPage++;
-    this.renderNotes();
-
-    this.isLoading = false;
-
-    // 隐藏加载提示
-    if (loadingIndicator) {
-      loadingIndicator.style.display = 'none';
+    try {
+      this.currentPage++;
+      this.renderNotes();
+    } finally {
+      this.isLoading = false;
     }
   }
 }
 
 // 创建全局模态框实例
 const pastenoteModal = new PasteNoteModal();
+globalThis.pastenoteModal = pastenoteModal;
 
 // 监听来自 background 的消息
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.action === 'openModal') {
-    pastenoteModal.show();
+    pastenoteModal.show().then(() => sendResponse({ ok: true }), error => {
+      console.error('PasteNote modal failed:', error);
+      sendResponse({ ok: false, error: error.message });
+    });
     return true;
   }
 });
+})();

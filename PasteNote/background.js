@@ -65,7 +65,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
     if (!chrome.scripting || !chrome.scripting.executeScript) return;
     chrome.scripting.executeScript({
       target: { tabId: tab.id, frameIds: [frameId] },
-      files: ['content.js']
+      files: ['noteData.js', 'content.js']
     }, () => {
       if (chrome.runtime.lastError) {
         console.debug('Inject content script failed:', chrome.runtime.lastError.message);
@@ -83,7 +83,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 // Handle storage changes
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === 'local' && changes.memos_notes) {
-    console.log('Notes updated:', changes.memos_notes.newValue.length, 'notes');
+    console.log('Notes updated:', changes.memos_notes.newValue?.length || 0, 'notes');
   }
 });
 

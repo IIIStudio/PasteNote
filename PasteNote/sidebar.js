@@ -1,5 +1,4 @@
-// 复用 popup.js 的 MemosPlugin 类和功能
-// 侧边栏版本使用相同的逻辑，但 UI 适应侧边栏环境
+// 侧边栏交互；数据兼容、筛选和排序规则由 noteData.js 统一维护。
 
 class MemosPlugin {
   constructor() {
@@ -14,106 +13,97 @@ class MemosPlugin {
     this.currentPage = 1;
     this.pageSize = 20;
     this.isLoading = false;
+    this.renderedCount = 0;
+    this.imageHoverEnabled = true;
     this.nsfwFilterEnabled = false; // NSFW过滤开关
     this.archiveFilterEnabled = true; // 归档过滤开关（默认开启：隐藏已归档笔记）
-    // 从存储中恢复上次选择的分类
-    this.restoreLastCategory();
-    this.init();
+    this.ready = this.init();
+    this.ready.catch(error => {
+      console.error('PasteNote initialization failed:', error);
+      this.showToast('加载笔记失败：' + error.message);
+    });
   }
 
   async init() {
-     await this.loadNotes();
-     await this.getCurrentTabInfo();
-     this.bindEvents();
+    await Promise.all([this.loadNotes(), this.getCurrentTabInfo()]);
+    this.bindEvents();
+    this.bindTagInputEvents();
     this.bindCategoryModalEvents();
     this.bindCategoryContextMenu();
     this.bindRenameCategoryModal();
     this.bindConfirmModalEvents();
     this.bindAlertModalEvents();
-     // 在 init 中调用 filterNotes 而不是 renderNotes，确保正确的排序
-     this.filterNotes();
-     this.renderCategories();
-     this.renderTags();
-     this.renderCalendar();
-     this.updateSyncButtons();
-     this.listenForTabChanges();
-     this.bindScrollEvent();
-     // 监听容器宽度变化，重新渲染热力图（防抖），使列数随侧边栏宽度自适应
-     const calWrap = document.querySelector('.calendar-container');
-     let resizeTimer = null;
-     const debouncedRender = () => {
-       if (resizeTimer) clearTimeout(resizeTimer);
-       resizeTimer = setTimeout(() => this.renderCalendar(), 150);
-     };
-     if (calWrap && window.ResizeObserver) {
-       // ResizeObserver 能精准捕获侧边栏拖动带来的宽度变化
-       new ResizeObserver(debouncedRender).observe(calWrap);
-     } else {
-       window.addEventListener('resize', debouncedRender);
-     }
-     // 保存当前分类到存储
-     this.saveLastCategory();
-     // 加载并应用图片预览开关状态
-     await this.loadImageHoverState();
-     // 加载并应用NSFW过滤开关状态
-     await this.loadNsfwFilterState();
-     // 加载并应用归档过滤开关状态
-     await this.loadArchiveFilterState();
-     }
-
-async loadNotes() {
-   const result = await chrome.storage.local.get(['memos_notes', 'memos_categories']);
-   this.notes = result.memos_notes || [];
-   this.categories = result.memos_categories || {
-     "default": []
-   };
-   // 为旧数据添加颜色属性
-   this.notes.forEach(note => {
-     if (!note.color) {
-       note.color = 'white';
-     }
-     if (!note.category) {
-       note.category = 'default';
-     }
-     });
-     // 为旧数据补齐归档字段
-     this.normalizeNotesArchived();
-     // 确保 filteredNotes 正确初始化，保持置顶顺序
-   this.filteredNotes = this.sortNotes([...this.notes]);
-   this.currentPage = 1;
-   this.renderedCount = 0;
- }
-
-  // 排序：置顶笔记优先，其余按创建时间倒序
-  sortNotes(notes) {
-    return notes.sort((a, b) => {
-      if (a.pinned && !b.pinned) return -1;
-      if (!a.pinned && b.pinned) return 1;
-      return new Date(b.createdAt) - new Date(a.createdAt);
-    });
-  }
-
-  // 为缺失归档字段的笔记补齐 archived=false
-  normalizeNotesArchived() {
-    this.notes.forEach(note => {
-      if (typeof note.archived !== 'boolean') {
-        note.archived = false;
-      }
-    });
-  }
-
-  async saveNotes() {
-    await chrome.storage.local.set({ 
-  memos_notes: this.notes,
-  memos_categories: this.categories
-});
-    // 如果启用了云同步，自动上传到云端
-    const result = await chrome.storage.local.get(['cos_enabled']);
-    const syncEnabled = result.cos_enabled === true;
-    if (syncEnabled) {
-      this.syncToCloud();
+    // 所有偏好已加载，首次渲染即可应用分类与筛选设置。
+    this.filterNotes();
+    this.renderCategories();
+    this.renderTags();
+    this.renderCalendar();
+    this.updateSyncButtons();
+    this.listenForTabChanges();
+    this.bindScrollEvent();
+    // 监听容器宽度变化，重新渲染热力图（防抖），使列数随侧边栏宽度自适应。
+    const calWrap = document.querySelector('.calendar-container');
+    let resizeTimer = null;
+    const debouncedRender = () => {
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => this.renderCalendar(), 150);
+    };
+    if (calWrap && window.ResizeObserver) {
+      new ResizeObserver(debouncedRender).observe(calWrap);
+    } else {
+      window.addEventListener('resize', debouncedRender);
     }
-   }
+    this.saveLastCategory();
+  }
+
+  async loadNotes() {
+    const result = await chrome.storage.local.get([
+      'memos_notes', 'memos_categories', 'lastSelectedCategory',
+      'imageHoverEnabled', 'nsfwFilterEnabled', 'archiveFilterEnabled'
+    ]);
+    const data = PasteNoteData.normalizeData({
+      memos_notes: result.memos_notes ?? [],
+      memos_categories: result.memos_categories
+    });
+    this.notes = data.memos_notes;
+    this.categories = data.memos_categories;
+    this.currentCategory = typeof result.lastSelectedCategory === 'string' && Object.hasOwn(this.categories, result.lastSelectedCategory)
+      ? result.lastSelectedCategory : 'default';
+    this.imageHoverEnabled = result.imageHoverEnabled !== false;
+    this.nsfwFilterEnabled = result.nsfwFilterEnabled === true;
+    this.archiveFilterEnabled = result.archiveFilterEnabled !== false;
+    document.getElementById('imageHoverToggle').checked = this.imageHoverEnabled;
+    document.getElementById('nsfwFilterToggle').checked = this.nsfwFilterEnabled;
+    document.getElementById('archiveFilterToggle').checked = this.archiveFilterEnabled;
+    this.applyImageHoverState(this.imageHoverEnabled);
+  }
+
+  getDataSnapshot() {
+    return { memos_notes: this.notes, memos_categories: this.categories };
+  }
+
+  async saveNotes({ sync = true } = {}) {
+    await chrome.storage.local.set(this.getDataSnapshot());
+    // 如果启用了云同步，自动上传到云端
+    if (sync) this.syncToCloud();
+  }
+
+  async replaceData(data, { sync = true } = {}) {
+    const normalized = PasteNoteData.normalizeData(data);
+    // 校验并成功写入后再替换界面数据，失败时保留当前笔记。
+    await chrome.storage.local.set(normalized);
+    this.notes = normalized.memos_notes;
+    this.categories = normalized.memos_categories;
+    if (!Object.hasOwn(this.categories, this.currentCategory)) this.currentCategory = 'default';
+    this.currentFilter.tags = [];
+    this.renderedCount = 0;
+    this.filterNotes();
+    this.renderCategories();
+    this.renderTags();
+    this.renderCalendar();
+    await this.saveLastCategory();
+    if (sync) this.syncToCloud();
+  }
 
    async getCurrentTabInfo() {
     try {
@@ -142,48 +132,20 @@ async loadNotes() {
 
    // 分类管理方法
    addCategory(categoryName) {
-     if (!categoryName || this.categories[categoryName]) {
+     if (!categoryName || Object.hasOwn(this.categories, categoryName)) {
        return false;
      }
-     this.categories[categoryName] = [];
+     Object.defineProperty(this.categories, categoryName, { value: [], enumerable: true, writable: true, configurable: true });
      this.saveNotes();
      this.renderCategories();
      return true;
    }
-
-  // 恢复上次选择的分类
-  async restoreLastCategory() {
-    try {
-      const result = await chrome.storage.local.get(['lastSelectedCategory']);
-      if (result.lastSelectedCategory && this.categories[result.lastSelectedCategory]) {
-        this.currentCategory = result.lastSelectedCategory;
-      }
-    } catch (error) {
-    }
-  }
 
   // 保存当前分类到存储
   async saveLastCategory() {
     try {
       await chrome.storage.local.set({ lastSelectedCategory: this.currentCategory });
     } catch (error) {
-    }
-  }
-
-  // 加载图片预览开关状态
-  async loadImageHoverState() {
-    try {
-      const result = await chrome.storage.local.get(['imageHoverEnabled']);
-      // 默认开启
-      const enabled = result.imageHoverEnabled !== undefined ? result.imageHoverEnabled : true;
-      this.imageHoverEnabled = enabled;
-      const toggle = document.getElementById('imageHoverToggle');
-      if (toggle) {
-        toggle.checked = enabled;
-      }
-      this.applyImageHoverState(enabled);
-    } catch (error) {
-      this.imageHoverEnabled = true;
     }
   }
 
@@ -205,21 +167,6 @@ async loadNotes() {
     }
   }
 
-  // 加载NSFW过滤开关状态
-  async loadNsfwFilterState() {
-    try {
-      const result = await chrome.storage.local.get(['nsfwFilterEnabled']);
-      const enabled = result.nsfwFilterEnabled === true;
-      this.nsfwFilterEnabled = enabled;
-      const toggle = document.getElementById('nsfwFilterToggle');
-      if (toggle) {
-        toggle.checked = enabled;
-      }
-    } catch (error) {
-      this.nsfwFilterEnabled = false;
-    }
-  }
-
   // 切换NSFW过滤开关
   async toggleNsfwFilter(enabled) {
     this.nsfwFilterEnabled = enabled;
@@ -228,21 +175,6 @@ async loadNotes() {
     } catch (error) {
     }
     this.filterNotes();
-  }
-
-  // 加载归档过滤开关状态（默认开启：隐藏已归档笔记）
-  async loadArchiveFilterState() {
-    try {
-      const result = await chrome.storage.local.get(['archiveFilterEnabled']);
-      const enabled = result.archiveFilterEnabled !== undefined ? result.archiveFilterEnabled : true;
-      this.archiveFilterEnabled = enabled;
-      const toggle = document.getElementById('archiveFilterToggle');
-      if (toggle) {
-        toggle.checked = enabled;
-      }
-    } catch (error) {
-      this.archiveFilterEnabled = true;
-    }
   }
 
   // 切换归档过滤开关
@@ -258,7 +190,7 @@ async loadNotes() {
 
   // 切换笔记归档状态
   async toggleArchive(noteId, noteEl) {
-    const index = this.notes.findIndex(n => n.id == noteId);
+    const index = this.notes.findIndex(n => n.id === noteId);
     if (index === -1) return;
     const note = this.notes[index];
 
@@ -391,7 +323,7 @@ async loadNotes() {
        this.saveLastCategory();
      }
 
-     if (this.categories[categoryName]) {
+     if (Object.hasOwn(this.categories, categoryName)) {
        // 删除该分类下的所有笔记
        this.notes = this.notes.filter(note => note.category !== categoryName);
        delete this.categories[categoryName];
@@ -401,7 +333,6 @@ async loadNotes() {
        this.renderTags();
        this.filterNotes();
        this.renderCalendar();
-       this.renderNotes();
 
        this.showToast(`分类"${categoryName}"已删除，相关笔记已彻底删除`);
        return true;
@@ -410,8 +341,9 @@ async loadNotes() {
    }
 
   switchCategory(categoryName) {
-    if (this.categories[categoryName]) {
+    if (Object.hasOwn(this.categories, categoryName)) {
       this.currentCategory = categoryName;
+      this.currentFilter.tags = [];
       this.filterNotes();
       this.renderCategories();
       this.renderTags();
@@ -473,7 +405,7 @@ async loadNotes() {
       }
 
    changeNoteColor(noteId, color) {
-    const noteIndex = this.notes.findIndex(note => note.id == noteId);
+    const noteIndex = this.notes.findIndex(note => note.id === noteId);
     if (noteIndex !== -1) {
       this.notes[noteIndex].color = color;
       this.saveNotes();
@@ -518,20 +450,14 @@ async loadNotes() {
   }
 
    async syncToCloud() {
-     const config = await this.getCloudConfig();
-     if (!config) return;
-
-     if (typeof CloudSync === 'undefined') return;
-
      try {
+       const config = await this.getCloudConfig();
+       if (!config || typeof CloudSync === 'undefined') return;
        const sync = new CloudSync(config);
-       // 上传时同时保存笔记和分类数据
-       const dataToUpload = {
-         memos_notes: this.notes,
-         memos_categories: this.categories
-       };
-       await sync.upload(dataToUpload);
+       await sync.upload(this.getDataSnapshot());
      } catch (err) {
+       console.warn('自动云同步失败:', err);
+       this.showToast('本地已保存，云同步失败：' + err.message);
      }
    }
 
@@ -550,6 +476,13 @@ async loadNotes() {
          this.currentFilter.search = '';
          this.filterNotes();
          clearBtn.classList.remove('visible');
+       });
+
+       // 每个侧边栏只绑定一次，避免每次渲染为每张卡片增加全局监听器。
+       document.addEventListener('click', (e) => {
+         document.querySelectorAll('.color-picker-container.expanded').forEach(picker => {
+           if (!picker.contains(e.target)) picker.classList.remove('expanded');
+         });
        });
 
       // 分类容器事件委托 - 处理分类切换
@@ -701,46 +634,14 @@ async loadNotes() {
   }
 
   filterNotes() {
-    const search = this.currentFilter.search;
-    const isDateSearch = search && /^\d{4}-\d{2}-\d{2}$/.test(search);
-    const searchLower = search ? search.toLowerCase() : '';
-
-    this.filteredNotes = this.notes.filter(note => {
-      // NSFW过滤：开启时排除带有NSFW标签的笔记
-      if (this.nsfwFilterEnabled && note.tags.some(tag => tag.toLowerCase() === 'nsfw')) {
-        return false;
-      }
-
-      // 归档过滤：开启时排除已归档笔记
-      if (this.archiveFilterEnabled && note.archived) {
-        return false;
-      }
-
-      // 分类过滤：有搜索词时搜索全部，无搜索词时只显示当前分类
-      if (!search && note.category !== this.currentCategory) {
-        return false;
-      }
-
-      // 标签过滤
-      const matchesTags = this.currentFilter.tags.length === 0 ||
-        this.currentFilter.tags.every(tag => note.tags.includes(tag));
-
-      // 日期搜索：只匹配创建日期
-      if (isDateSearch) {
-        const noteDate = new Date(note.createdAt);
-        const noteDateStr = `${noteDate.getFullYear()}-${String(noteDate.getMonth() + 1).padStart(2, '0')}-${String(noteDate.getDate()).padStart(2, '0')}`;
-        return noteDateStr === search && matchesTags;
-      }
-
-      // 关键词搜索：匹配标题和内容
-      const matchesSearch = !search ||
-        note.title.toLowerCase().includes(searchLower) ||
-        note.content.toLowerCase().includes(searchLower);
-
-      return matchesSearch && matchesTags;
+    this.filteredNotes = PasteNoteData.filterNotes(this.notes, {
+      search: this.currentFilter.search,
+      tags: this.currentFilter.tags,
+      category: this.currentCategory,
+      hideNsfw: this.nsfwFilterEnabled,
+      hideArchived: this.archiveFilterEnabled,
+      searchAllCategories: true
     });
-
-    this.sortNotes(this.filteredNotes);
 
     // 记住之前已渲染的数量，避免编辑/分类变更后滚动位置丢失
     const previousCount = this.renderedCount;
@@ -766,18 +667,13 @@ async loadNotes() {
     const startIndex = (this.currentPage - 1) * this.pageSize;
     const endIndex = Math.min(startIndex + this.pageSize, this.filteredNotes.length);
 
-      // 如果没有更多笔记，移除加载提示
-      if (startIndex >= this.filteredNotes.length) {
-        const loadMoreBtn = document.getElementById('loadMoreBtn');
-        if (loadMoreBtn) {
-          loadMoreBtn.style.display = 'none';
-        }
-        return;
-      }
+    if (startIndex >= this.filteredNotes.length) return;
 
     // 渲染当前页的笔记
+    const fragment = document.createDocumentFragment();
     for (let i = startIndex; i < endIndex; i++) {
       const note = this.filteredNotes[i];
+      const noteId = PasteNoteData.escapeHtml(note.id);
       const div = document.createElement('div');
       let className = 'note-item';
       if (note.pinned) {
@@ -792,14 +688,14 @@ async loadNotes() {
 
       let titleHtml = '';
       if (note.title && note.title.trim()) {
-        titleHtml = `<div class="note-title">${note.title}</div>`;
+        titleHtml = `<div class="note-title">${PasteNoteData.escapeHtml(note.title)}</div>`;
       }
 
       let imageHtml = '';
       let imageBtnHtml = '';
       if (note.imageUrl && note.imageUrl.trim()) {
-        imageHtml = `<div class="note-image-preview"><img src="${note.imageUrl}" alt="" onerror="this.style.display='none'"></div>`;
-        imageBtnHtml = `<button class="note-image-btn" data-note-id="${note.id}" title="显示图片"><span class="image-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g class="loader-spin"><circle cx="12" cy="12" r="10"/><path d="M22 12a1 1 0 0 1-10 0 1 1 0 0 0-10 0"/><path d="M7 20.7a1 1 0 1 1 5-8.7 1 1 0 1 0 5-8.6"/><path d="M7 3.3a1 1 0 1 1 5 8.6 1 1 0 1 0 5 8.6"/></g></svg></span></button>`;
+        imageHtml = '<div class="note-image-preview"><img alt=""></div>';
+        imageBtnHtml = `<button class="note-image-btn" data-note-id="${noteId}" title="显示图片"><span class="image-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g class="loader-spin"><circle cx="12" cy="12" r="10"/><path d="M22 12a1 1 0 0 1-10 0 1 1 0 0 0-10 0"/><path d="M7 20.7a1 1 0 1 1 5-8.7 1 1 0 1 0 5-8.6"/><path d="M7 3.3a1 1 0 1 1 5 8.6 1 1 0 1 0 5 8.6"/></g></svg></span></button>`;
       }
 
       const createTime = new Date(note.createdAt).toLocaleString('zh-CN');
@@ -807,15 +703,15 @@ async loadNotes() {
       div.innerHTML = `
         ${titleHtml}
         ${imageHtml}
-        <div class="note-preview">${note.content.substring(0, 50)}${note.content.length > 50 ? '...' : ''}</div>
+        <div class="note-preview">${PasteNoteData.escapeHtml(note.content.substring(0, 50))}${note.content.length > 50 ? '...' : ''}</div>
         <div class="note-tags">
-          ${note.tags.map(tag => `<span class="note-tag">${tag}</span>`).join('')}
+          ${note.tags.map(tag => `<span class="note-tag">${PasteNoteData.escapeHtml(tag)}</span>`).join('')}
         </div>
-        <div class="note-category">${note.category && note.category !== 'default' ? note.category : '默认'}</div>
+        <div class="note-category">${PasteNoteData.escapeHtml(note.category !== 'default' ? note.category : '默认')}</div>
         ${note.archived ? '<div class="note-archived-badge">归档</div>' : ''}
         <div class="note-time">${createTime}</div>
         <div class="note-actions">
-          <div class="color-picker-container" data-note-id="${note.id}">
+          <div class="color-picker-container" data-note-id="${noteId}">
             <button class="color-picker-toggle" style="background: ${note.color === 'white' ? '#ffffff' : '#' + note.color}; ${note.color === 'white' ? 'border: 1px solid #ccc;' : ''}"></button>
             <div class="color-picker-dropdown">
               <button class="color-btn small ${note.color === 'white' ? 'active' : ''}" data-color="white" style="background: white; border: 1px solid #ccc;"></button>
@@ -828,11 +724,11 @@ async loadNotes() {
               <button class="color-btn small" data-color="767676" style="background: #767676;"></button>
             </div>
           </div>
-          <button class="note-pin-btn ${note.pinned ? 'pinned' : ''}" data-note-id="${note.id}" title="${note.pinned ? '取消置顶' : '置顶'}"><span class="pin-icon-wrap">${note.pinned ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path class="pin-off-slash" d="m2 2 20 20" stroke-dasharray="29"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/></svg>' : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M9 10.8c0 .8-.4 1.5-1.1 1.8l-1.8.9c-.7.3-1.1 1-1.1 1.8v.8c0 .6.4 1 1 1h12c.6 0 1-.4 1-1v-.8c0-.8-.4-1.5-1.1-1.8l-1.8-.9c-.7-.3-1.1-1-1.1-1.8v-3.8c0-.6.4-1 1-1 1.1 0 2-.9 2-2s-.9-2-2-2h-8c-1.1 0-2 .9-2 2s.9 2 2 2 1 .4 1 1v3.8Z"/></svg>'}</span></button>
-          <button class="note-edit-btn" data-note-id="${note.id}" title="编辑"><span class="edit-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 10 3 3"/><path d="M6.5 21A3.5 3.5 0 1 0 3 17.5a2.62 2.62 0 0 1-.708 1.792A1 1 0 0 0 3 21z"/><path d="M9.969 17.031 21.378 5.624a1 1 0 0 0-3.002-3.002L6.967 14.031"/></svg></span></button>
+          <button class="note-pin-btn ${note.pinned ? 'pinned' : ''}" data-note-id="${noteId}" title="${note.pinned ? '取消置顶' : '置顶'}"><span class="pin-icon-wrap">${note.pinned ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M15 9.34V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H7.89"/><path class="pin-off-slash" d="m2 2 20 20" stroke-dasharray="29"/><path d="M9 9v1.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h11"/></svg>' : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="17" x2="12" y2="22"/><path d="M9 10.8c0 .8-.4 1.5-1.1 1.8l-1.8.9c-.7.3-1.1 1-1.1 1.8v.8c0 .6.4 1 1 1h12c.6 0 1-.4 1-1v-.8c0-.8-.4-1.5-1.1-1.8l-1.8-.9c-.7-.3-1.1-1-1.1-1.8v-3.8c0-.6.4-1 1-1 1.1 0 2-.9 2-2s-.9-2-2-2h-8c-1.1 0-2 .9-2 2s.9 2 2 2 1 .4 1 1v3.8Z"/></svg>'}</span></button>
+          <button class="note-edit-btn" data-note-id="${noteId}" title="编辑"><span class="edit-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m11 10 3 3"/><path d="M6.5 21A3.5 3.5 0 1 0 3 17.5a2.62 2.62 0 0 1-.708 1.792A1 1 0 0 0 3 21z"/><path d="M9.969 17.031 21.378 5.624a1 1 0 0 0-3.002-3.002L6.967 14.031"/></svg></span></button>
           ${imageBtnHtml}
-          <button class="note-archive-btn${note.archived ? ' archived' : ''}" data-note-id="${note.id}" title="${note.archived ? '取消归档' : '归档'}"><span class="archive-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></svg></span></button>
-          <button class="note-delete-btn" data-note-id="${note.id}" title="删除"><span class="delete-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g class="trash-lid"><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M3 6h18"/></g><path class="trash-body" d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><g class="trash-lines"><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></g></svg></span></button>
+          <button class="note-archive-btn${note.archived ? ' archived' : ''}" data-note-id="${noteId}" title="${note.archived ? '取消归档' : '归档'}"><span class="archive-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z"/><path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12"/><path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17"/></svg></span></button>
+          <button class="note-delete-btn" data-note-id="${noteId}" title="删除"><span class="delete-icon-wrap"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><g class="trash-lid"><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><path d="M3 6h18"/></g><path class="trash-body" d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><g class="trash-lines"><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></g></svg></span></button>
         </div>
       `;
 
@@ -846,8 +742,11 @@ async loadNotes() {
 
         // 图片浮层预览定位：图片右边缘对齐笔记右边缘，优先显示在下方，空间不足时显示在上方
         const previewEl = div.querySelector('.note-image-preview');
+        const previewImage = previewEl.querySelector('img');
+        previewImage.onerror = () => { previewImage.style.display = 'none'; };
         div.addEventListener('mouseenter', () => {
           if (!this.imageHoverEnabled) return;
+          if (!previewImage.hasAttribute('src')) previewImage.src = note.imageUrl;
           const rect = div.getBoundingClientRect();
           const previewMaxHeight = 350; // 匹配 CSS .note-image-preview max-height
 
@@ -870,7 +769,7 @@ async loadNotes() {
       // 单击复制笔记内容
       div.addEventListener('click', (e) => {
         // 如果点击的是编辑、删除、置顶、图片按钮或颜色选择器，不触发复制
-        if (e.target.classList.contains('note-edit-btn') || e.target.classList.contains('note-delete-btn') || e.target.classList.contains('note-pin-btn') || e.target.classList.contains('note-image-btn') || e.target.closest('.note-archive-btn') || e.target.closest('.color-picker-container')) {
+        if (e.target.closest('.note-actions')) {
           return;
         }
         // 检查是否有 url 标签（不区分大小写）
@@ -932,13 +831,6 @@ async loadNotes() {
         }
       });
       
-      // 点击外部区域折叠颜色选择器
-      document.addEventListener('click', (e) => {
-        if (!colorPicker.contains(e.target)) {
-          colorPicker.classList.remove('expanded');
-        }
-      });
-
       // 置顶按钮点击事件
       const pinBtn = div.querySelector('.note-pin-btn');
       pinBtn.addEventListener('click', (e) => {
@@ -981,12 +873,11 @@ async loadNotes() {
         });
       }
 
-      container.appendChild(div);
+      fragment.appendChild(div);
       this.renderedCount = endIndex;
     }
+    container.appendChild(fragment);
 
-    // 更新或创建加载更多按钮
-    this.updateLoadMoreButton();
   }
 
   renderTags() {
@@ -1000,7 +891,7 @@ async loadNotes() {
 
     allTags.forEach(tag => {
       const span = document.createElement('span');
-      span.className = 'tag';
+      span.className = 'tag' + (this.currentFilter.tags.includes(tag) ? ' active' : '');
       span.textContent = tag;
       span.addEventListener('click', () => this.toggleTagFilter(tag));
       container.appendChild(span);
@@ -1056,6 +947,8 @@ async loadNotes() {
     startDate.setDate(startDate.getDate() - (weekCount - 1) * 7);
     // 总天数严格等于 列数 * 7，避免多出 1 列被 overflow 裁切
     const totalDays = weekCount * 7;
+    const notesByDate = PasteNoteData.countNotesByDate(this.notes);
+    const fragment = document.createDocumentFragment();
 
     // 创建日期数组，从最早到今天
     const days = [];
@@ -1071,24 +964,13 @@ async loadNotes() {
       if (date > today) return;
 
       // 使用本地时区格式化日期
-      const year = date.getFullYear();
-      const month = String(date.getMonth() + 1).padStart(2, '0');
-      const day = String(date.getDate()).padStart(2, '0');
-      const dateStr = `${year}-${month}-${day}`;
+      const dateStr = PasteNoteData.localDateKey(date);
 
       const dayDiv = document.createElement('div');
       dayDiv.className = 'calendar-day';
       dayDiv.dataset.date = dateStr;
 
-      const notesOnDay = this.notes.filter(note => {
-        const noteDate = new Date(note.createdAt);
-        const noteYear = noteDate.getFullYear();
-        const noteMonth = String(noteDate.getMonth() + 1).padStart(2, '0');
-        const noteDay = String(noteDate.getDate()).padStart(2, '0');
-        const noteDateStr = `${noteYear}-${noteMonth}-${noteDay}`;
-        return noteDateStr === dateStr;
-      });
-      const noteCount = notesOnDay.length;
+      const noteCount = notesByDate.get(dateStr) || 0;
 
       if (noteCount > 0) {
         // 颜色等级计算：1条=level1, 2-3条=level2, 4-5条=level3, 6+条=level4
@@ -1125,7 +1007,6 @@ async loadNotes() {
           document.getElementById('searchInput').value = dateStr;
           document.getElementById('clearSearchBtn').classList.add('visible');
           this.filterNotes();
-          this.renderNotes();
           this.showToast(`已显示 ${dateStr} 的笔记`);
         } else {
           // 点击空白格子：取消日期筛选
@@ -1134,14 +1015,14 @@ async loadNotes() {
             document.getElementById('searchInput').value = '';
             document.getElementById('clearSearchBtn').classList.remove('visible');
             this.filterNotes();
-            this.renderNotes();
             this.showToast('已取消日期筛选');
           }
         }
       });
 
-      container.appendChild(dayDiv);
+      fragment.appendChild(dayDiv);
     });
+    container.appendChild(fragment);
 
     // 在活跃度标题右边显示笔记总数
     const calendarContainer = document.querySelector('.calendar-container h3');
@@ -1205,8 +1086,7 @@ async loadNotes() {
         document.getElementById('noteContent').value = note.content;
         document.getElementById('noteImageUrl').value = note.imageUrl || '';
         this.selectedTags = [...note.tags];
-        // 恢复笔记原有颜色
-        this.applyColorToEditor(note.color || 'white');
+        this.currentColor = note.color || 'white';
         // 编辑笔记时显示或隐藏置顶横幅
         if (pinnedBanner) {
           pinnedBanner.style.display = note.pinned ? 'block' : 'none';
@@ -1239,9 +1119,8 @@ async loadNotes() {
      }
 
        this.renderTagsWrapper();
-       this.bindTagInputEvents();
-
        modal.style.display = 'block';
+       this.applyColorToEditor();
      }
 
   hideNoteModal() {
@@ -1472,7 +1351,7 @@ async loadNotes() {
       this.hideRenameCategoryModal();
       return;
     }
-    if (this.categories[newName]) {
+    if (Object.hasOwn(this.categories, newName)) {
       this.showToast('分类名称已存在');
       return;
     }
@@ -1481,10 +1360,10 @@ async loadNotes() {
   }
 
   renameCategory(oldName, newName) {
-    if (!this.categories[oldName]) return;
+    if (oldName === 'default' || !Object.hasOwn(this.categories, oldName) || Object.hasOwn(this.categories, newName)) return;
 
     // 更新分类键名
-    this.categories[newName] = this.categories[oldName];
+    Object.defineProperty(this.categories, newName, { value: this.categories[oldName], enumerable: true, writable: true, configurable: true });
     delete this.categories[oldName];
 
     // 更新该分类下所有笔记的 category 字段
@@ -1500,6 +1379,7 @@ async loadNotes() {
     }
 
     this.saveNotes();
+    this.saveLastCategory();
     this.renderCategories();
     this.filterNotes();
     this.showToast('分类已重命名');
@@ -1655,19 +1535,7 @@ async loadNotes() {
         this.renderTagsWrapper();
         this.renderTags();
         this.filterNotes();
-        this.renderNotes();
         this.renderCalendar();
-
-        // 强制刷新标签包装器DOM
-        requestAnimationFrame(() => {
-          this.renderTagsWrapper();
-          const wrapper = document.getElementById('tagsWrapper');
-          if (wrapper) {
-            wrapper.style.opacity = '0.99';
-            wrapper.offsetHeight; // 强制重排
-            wrapper.style.opacity = '';
-          }
-        });
 
         this.showToast(`标签"${tag}"已删除，已从相关笔记中移除`);
       }
@@ -1695,13 +1563,14 @@ async loadNotes() {
       } else {
         // 新建笔记，使用选择的分类
         const note = {
-          id: Date.now(),
+          id: crypto.randomUUID(),
           title,
           content,
           imageUrl,
           tags,
           color: this.currentColor,
           category: category,
+          pinned: false,
           archived: false,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString()
@@ -1724,11 +1593,7 @@ async loadNotes() {
        this.uploadToCloud();
      } else {
        // 本地导出 - 同时导出笔记和分类数据
-       const dataToExport = {
-         memos_notes: this.notes,
-         memos_categories: this.categories
-       };
-       const dataStr = JSON.stringify(dataToExport, null, 2);
+       const dataStr = JSON.stringify(this.getDataSnapshot(), null, 2);
        const blob = new Blob([dataStr], { type: 'application/json' });
        const url = URL.createObjectURL(blob);
        const link = document.createElement('a');
@@ -1757,35 +1622,7 @@ async loadNotes() {
              const text = await file.text();
              const importedData = JSON.parse(text);
              
-             // 检查数据是新的格式（包含笔记和分类）还是旧格式（只有笔记数组）
-             if (importedData.memos_notes && importedData.memos_categories) {
-               // 新格式：包含笔记和分类
-               this.notes = importedData.memos_notes || [];
-               this.categories = importedData.memos_categories || { "default": [] };
-             } else if (Array.isArray(importedData)) {
-               // 旧格式：只有笔记数组
-               this.notes = importedData;
-               this.categories = { "default": [] };
-               // 为旧数据添加分类属性
-               this.notes.forEach(note => {
-                 if (!note.category) {
-                   note.category = 'default';
-                 }
-               });
-             } else {
-               await this.showAlert('导入失败', '无效的文件格式');
-               return;
-             }
-
-             // 为旧数据补齐归档字段
-             this.normalizeNotesArchived();
-             
-             this.saveNotes();
-             this.filterNotes();
-             this.renderCategories(); // 添加分类刷新
-             this.renderNotes();
-             this.renderTags();
-             this.renderCalendar();
+             await this.replaceData(importedData);
              this.showToast('导入成功');
            } catch (err) {
              await this.showAlert('导入失败', err.message);
@@ -1797,9 +1634,7 @@ async loadNotes() {
    }
 
   showImageLightbox(imageUrl) {
-    // 移除已有的灯箱
-    const existing = document.getElementById('imageLightbox');
-    if (existing) existing.remove();
+    if (this.closeImageLightbox) this.closeImageLightbox();
 
     const overlay = document.createElement('div');
     overlay.id = 'imageLightbox';
@@ -1827,13 +1662,16 @@ async loadNotes() {
     document.body.appendChild(overlay);
 
     // 点击或 ESC 关闭
-    overlay.addEventListener('click', () => overlay.remove());
-    const escHandler = (e) => {
-      if (e.key === 'Escape') {
-        overlay.remove();
-        document.removeEventListener('keydown', escHandler);
-      }
+    const close = () => {
+      overlay.remove();
+      document.removeEventListener('keydown', escHandler);
+      this.closeImageLightbox = null;
     };
+    const escHandler = (e) => {
+      if (e.key === 'Escape') close();
+    };
+    this.closeImageLightbox = close;
+    overlay.addEventListener('click', close);
     document.addEventListener('keydown', escHandler);
   }
 
@@ -1897,10 +1735,12 @@ async loadNotes() {
 
      // 创建新笔记，默认添加到当前分类
      const newNote = {
-       id: Date.now().toString(),
+       id: crypto.randomUUID(),
        title: title,
        content: url,
        tags: ['URL'],
+       color: 'white',
+       imageUrl: '',
        category: this.currentCategory,
        archived: false,
        createdAt: new Date().toISOString(),
@@ -1954,9 +1794,7 @@ async loadNotes() {
 
       const result = await response.json();
       if (result.data && result.data.url) {
-        // 去掉图片名称，只保留目录路径
-        const url = result.data.url;
-        imageUrlInput.value = url.substring(0, url.lastIndexOf('/') + 1);
+        imageUrlInput.value = result.data.url;
         this.showToast('图片上传成功');
       } else {
         throw new Error('未获取到图片链接');
@@ -2093,41 +1931,17 @@ async loadNotes() {
 
     try {
       const sync = new CloudSync(config);
-       sync.download().then(async (data) => {
-         if (data) {
-           if (await this.showConfirm('下载确认', '下载云端数据将覆盖本地数据，是否继续？')) {
-             // 检查数据是新的格式（包含笔记和分类）还是旧格式（只有笔记）
-             if (data.memos_notes && data.memos_categories) {
-               this.notes = data.memos_notes || [];
-               this.categories = data.memos_categories || { "default": [] };
-             } else {
-               // 旧格式，只有笔记数据
-               this.notes = data || [];
-               this.categories = { "default": [] };
-               // 为旧数据添加分类属性
-               this.notes.forEach(note => {
-                 if (!note.category) {
-                   note.category = 'default';
-                 }
-               });
-             }
-             // 为旧数据补齐归档字段
-             this.normalizeNotesArchived();
-             this.saveNotes();
-             this.filterNotes();
-             this.renderCategories(); // 添加分类刷新
-             this.renderTags();
-             this.renderCalendar();
-             this.showToast('已从云端下载数据');
-           }
-         } else {
-           this.showToast('云端暂无数据');
-         }
-       }).catch(async (err) => {
-         await this.showAlert('下载失败', err.message);
-       });
+      const data = await sync.download();
+      if (data === null) {
+        this.showToast('云端暂无数据');
+        return;
+      }
+      if (await this.showConfirm('下载确认', '下载云端数据将覆盖本地数据，是否继续？')) {
+        await this.replaceData(data, { sync: false });
+        this.showToast('已从云端下载数据');
+      }
     } catch (err) {
-      await this.showAlert('同步失败', err.message);
+      await this.showAlert('下载失败', err.message);
     }
   }
 
@@ -2138,24 +1952,6 @@ async loadNotes() {
        return;
      }
 
-     // 详细检查配置参数
-     if (!config.bucket) {
-       await this.showAlert('配置错误', 'Bucket 参数为空，请重新配置云同步');
-       return;
-     }
-     if (!config.secretId) {
-       await this.showAlert('配置错误', 'SecretId 参数为空，请重新配置云同步');
-       return;
-     }
-     if (!config.secretKey) {
-       await this.showAlert('配置错误', 'SecretKey 参数为空，请重新配置云同步');
-       return;
-     }
-     if (!config.region) {
-       await this.showAlert('配置错误', 'Region 参数为空，请重新配置云同步');
-       return;
-     }
-
      if (typeof CloudSync === 'undefined') {
        this.showToast('云同步模块未加载');
        return;
@@ -2163,11 +1959,7 @@ async loadNotes() {
 
     try {
       const sync = new CloudSync(config);
-      const dataToUpload = {
-        memos_notes: this.notes,
-        memos_categories: this.categories
-      };
-      await sync.upload(dataToUpload);
+      await sync.upload(this.getDataSnapshot());
       this.showToast('已上传到云端');
      } catch (err) {
        console.error('Upload error details:', err);
@@ -2187,35 +1979,6 @@ async loadNotes() {
     } else {
       importBtn.textContent = '导入';
       exportBtn.textContent = '导出';
-    }
-  }
-
-  updateLoadMoreButton() {
-    // 创建加载提示元素
-    let loadingIndicator = document.getElementById('loadingIndicator');
-
-    if (this.renderedCount < this.filteredNotes.length) {
-      if (!loadingIndicator) {
-        loadingIndicator = document.createElement('div');
-        loadingIndicator.id = 'loadingIndicator';
-        loadingIndicator.className = 'loading-indicator';
-        loadingIndicator.style.cssText = `
-          text-align: center;
-          padding: 20px;
-          color: #999;
-          font-size: 14px;
-          display: none;
-        `;
-        loadingIndicator.textContent = '加载中...';
-        document.getElementById('notesList').appendChild(loadingIndicator);
-      }
-      // 有更多笔记时，不显示任何提示，等待滚动触发
-      loadingIndicator.style.display = 'none';
-    } else {
-      // 没有更多笔记，不显示提示
-      if (loadingIndicator) {
-        loadingIndicator.style.display = 'none';
-      }
     }
   }
 
@@ -2246,31 +2009,17 @@ async loadNotes() {
       if (distanceToBottom <= threshold) {
         this.loadMoreNotes();
       }
-    });
+    }, { passive: true });
   }
 
-  async loadMoreNotes() {
-    if (this.isLoading) return;
-
+  loadMoreNotes() {
+    if (this.isLoading || this.renderedCount >= this.filteredNotes.length) return;
     this.isLoading = true;
-
-    const loadingIndicator = document.getElementById('loadingIndicator');
-    if (loadingIndicator) {
-      loadingIndicator.textContent = '加载中...';
-      loadingIndicator.style.display = 'block';
-    }
-
-    // 模拟异步加载延迟
-    await new Promise(resolve => setTimeout(resolve, 300));
-
-    this.currentPage++;
-    this.renderNotes();
-
-    this.isLoading = false;
-
-    // 隐藏加载提示
-    if (loadingIndicator) {
-      loadingIndicator.style.display = 'none';
+    try {
+      this.currentPage++;
+      this.renderNotes();
+    } finally {
+      this.isLoading = false;
     }
   }
 
