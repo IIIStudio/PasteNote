@@ -9,7 +9,7 @@ class PasteNoteModal {
      this.notes = [];
      this.filteredNotes = [];
      this.categories = { "default": [] }; // 分类数据结构
-     this.currentCategory = 'default'; // 当前选中的分类
+     this.currentCategory = null; // null 表示全部分类
      this.currentPage = 1;
      this.pageSize = 20;
      this.isLoading = false;
@@ -148,7 +148,7 @@ class PasteNoteModal {
      this.categories = data.memos_categories;
      this.imageHoverEnabled = result.imageHoverEnabled !== false;
      this.nsfwFilterEnabled = result.nsfwFilterEnabled === true;
-     this.currentCategory = 'default';
+     this.currentCategory = null;
      this.currentPage = 1;
      this.renderedCount = 0;
      this.selectedTag = null;
