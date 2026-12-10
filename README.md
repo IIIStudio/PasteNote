@@ -34,7 +34,7 @@ PasteNote 是一款基于浏览器侧边栏的笔记扩展，帮助用户快速�
 
 https://microsoftedge.microsoft.com/addons/detail/pastenote/nghodiikfbjefielfngnfflhjhhnliac
 
-### 最新版本（v1.3）
+### 最新版本（v1.4.3）
 
 - 最新下载地址：https://cnb.cool/IIIStudio/Code/Greasemonkey/PasteNote/-/releases
 

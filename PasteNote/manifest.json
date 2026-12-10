@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "PasteNote",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "description": "自托管笔记和收藏管理浏览器插件",
   "permissions": [
     "storage",
